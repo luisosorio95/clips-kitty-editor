@@ -1,0 +1,1362 @@
+diff --git a/scripts/test-tyrions-censor.py b/scripts/test-tyrions-censor.py
+new file mode 100644
+index 0000000..13d85aa
+--- /dev/null
++++ b/scripts/test-tyrions-censor.py
+@@ -0,0 +1,102 @@
++#!/usr/bin/env python3
++"""Independent FFmpeg CLI check of the editor's existing AudioBus algorithm.
++The Rust/Slint build and the actual editor/export integration are separate
++tests; this script does not claim to run them.
++Usage: python3 scripts/test-tyrions-censor.py (FFmpeg must be on PATH).
++"""
++from pathlib import Path
++import array
++import math
++import subprocess
++import sys
++import tomllib
++
++ROOT = Path(__file__).resolve().parents[1]
++RATE = 48000
++SECONDS = 4
++EDGE = 0.002
++PACKAGES = ROOT / "src/crates/concat-effects/packages"
++
++
++def chain(mode):
++    p = PACKAGES / ("tyrions.censor-" + mode)
++    value = tomllib.loads((p / "effect.toml").read_text())["ffmpeg"]["chain"]
++    assert value == tomllib.loads((p / "fixtures.toml").read_text())["case"][0]["chain"]
++    assert not any(c in value for c in ";[]\n\r")
++    return value
++
++
++def stage(index, mode, start, end):
++    # Same three-way subtraction/replacement as audio.rs::bus_stage,
++    # full strength, default 2 ms fade, timeline origin = 0.
++    gate = f"afade=t=in:st={start:.6f}:d={EDGE:.6f},afade=t=out:st={end-EDGE:.6f}:d={EDGE:.6f}"
++    x, y = f"s{index}", f"s{index+1}"
++    return (f"[{x}]asplit=3[{x}d][{x}u][{x}t];"
++            f"[{x}u]{gate},volume=-1[{x}n];"
++            f"[{x}t]{gate},{chain(mode)},{gate},volume=1[{x}w];"
++            f"[{x}d][{x}n][{x}w]amix=inputs=3:normalize=0,aresample={RATE},asetpts=N/SR/TB[{y}]")
++
++
++def mix(spans):
++    graph = ("[0:a]aformat=channel_layouts=stereo[a];"
++             "[1:a]aformat=channel_layouts=stereo[b];"
++             "[a][b]amix=inputs=2:normalize=0,aresample=48000,asetpts=N/SR/TB[s0]")
++    for i, (mode, start, end) in enumerate(spans):
++        graph += ";" + stage(i, mode, start, end)
++    cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
++           f"sine=frequency=440:sample_rate={RATE}:duration={SECONDS}",
++           "-f", "lavfi", "-i", f"sine=frequency=660:sample_rate={RATE}:duration={SECONDS}",
++           "-filter_complex", graph, "-map", f"[s{len(spans)}]", "-f", "f32le", "-"]
++    data = array.array("f")
++    data.frombytes(subprocess.check_output(cmd))
++    if sys.byteorder != "little":
++        data.byteswap()
++    assert len(data) == SECONDS * RATE * 2
++    return data
++
++
++def part(data, a, b):
++    return data[round(a * RATE) * 2:round(b * RATE) * 2]
++
++
++def rms(data):
++    return math.sqrt(sum(x * x for x in data) / len(data))
++
++
++def diff(a, b, start, end):
++    return max(abs(x - y) for x, y in zip(part(a, start, end), part(b, start, end)))
++
++
++def frequency(data, start, end):
++    samples = part(data, start, end)[::2]
++    rises = sum(x <= 0 < y for x, y in zip(samples, samples[1:]))
++    return rises / (end - start)
++
++
++def run():
++    base = mix([])
++    for mode in ("mute", "beep"):
++        out = mix([(mode, 1, 2)])
++        assert diff(base, out, 0, .99) < 1e-6
++        assert diff(base, out, 2.01, SECONDS) < 1e-6
++        level = rms(part(out, 1.1, 1.9))
++        if mode == "mute":
++            assert level < 1e-6
++        else:
++            assert .12 < level < .14
++            assert abs(frequency(out, 1.1, 1.9) - 1000) < 3
++        print(f"PASS {mode}: {len(out)//2} stereo frames, RMS={level:.8f}, unchanged outside span")
++    adjacent = mix([("mute", 1, 1.5), ("beep", 1.5, 2)])
++    assert rms(part(adjacent, 1.05, 1.45)) < 1e-6
++    assert .12 < rms(part(adjacent, 1.55, 1.95)) < .14
++    assert diff(base, adjacent, 0, .99) < 1e-6
++    assert diff(base, adjacent, 2.01, SECONDS) < 1e-6
++    print("PASS adjacent mute/beep spans (no time shift)")
++    restored = mix([])
++    assert restored == base
++    print("PASS removal of treatment restores original sample-for-sample")
++    print("FFmpeg-only tests complete. Rust/Slint and Windows executable NOT built/tested.")
++
++
++if __name__ == "__main__":
++    run()
+diff --git a/src/crates/concat-doc/src/commands/clips.rs b/src/crates/concat-doc/src/commands/clips.rs
+index 83f3ee5..dd8f9cd 100644
+--- a/src/crates/concat-doc/src/commands/clips.rs
++++ b/src/crates/concat-doc/src/commands/clips.rs
+@@ -196,7 +196,16 @@ impl Ed<'_> {
+     ) -> Result<ItemId, CommandError> {
+         let start = floor_zero(start);
+         let len = len.unwrap_or(TITLE_LEN);
+-        let lane = self.lane_for(lane, true, start, len)?;
++        // Caption censorship with no reusable lane always gets a new
++        // top lane, never an empty muted or caption lane.
++        let lane = if sound && lane.is_none()
++            && matches!(package, "tyrions.censor-mute" | "tyrions.censor-beep")
++        {
++            let sequence = self.showing()?;
++            self.new_lane(sequence, Stack::Top)?
++        } else {
++            self.lane_for(lane, true, start, len)?
++        };
+         let effect = Effect::new(self.mint()?, package);
+         let content = if sound {
+             Content::SoundLayer
+diff --git a/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml b/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml
+new file mode 100644
+index 0000000..c88b958
+--- /dev/null
++++ b/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml
+@@ -0,0 +1,10 @@
++[effect]
++id = "tyrions.censor-beep"
++name = "Censor Beep"
++kind = "audio"
++category = "Clean"
++order = 91
++description = "Replace audio in a sound layer with a 1000 Hz tone."
++
++[ffmpeg]
++chain = "aeval=exprs='0.18*sin(2*PI*1000*t)|0.18*sin(2*PI*1000*t)'"
+diff --git a/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml b/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml
+new file mode 100644
+index 0000000..b81bd38
+--- /dev/null
++++ b/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml
+@@ -0,0 +1,3 @@
++[[case]]
++name = "default"
++chain = "aeval=exprs='0.18*sin(2*PI*1000*t)|0.18*sin(2*PI*1000*t)'"
+diff --git a/src/crates/concat-effects/packages/tyrions.censor-mute/effect.toml b/src/crates/concat-effects/packages/tyrions.censor-mute/effect.toml
+new file mode 100644
+index 0000000..f8e6922
+--- /dev/null
++++ b/src/crates/concat-effects/packages/tyrions.censor-mute/effect.toml
+@@ -0,0 +1,10 @@
++[effect]
++id = "tyrions.censor-mute"
++name = "Censor Mute"
++kind = "audio"
++category = "Clean"
++order = 90
++description = "Replace audio in a sound layer with silence."
++
++[ffmpeg]
++chain = "volume=0"
+diff --git a/src/crates/concat-effects/packages/tyrions.censor-mute/fixtures.toml b/src/crates/concat-effects/packages/tyrions.censor-mute/fixtures.toml
+new file mode 100644
+index 0000000..47efbbf
+--- /dev/null
++++ b/src/crates/concat-effects/packages/tyrions.censor-mute/fixtures.toml
+@@ -0,0 +1,3 @@
++[[case]]
++name = "default"
++chain = "volume=0"
+diff --git a/src/crates/concat-host/tests/export.rs b/src/crates/concat-host/tests/export.rs
+index 6bac624..f2d0c4b 100644
+--- a/src/crates/concat-host/tests/export.rs
++++ b/src/crates/concat-host/tests/export.rs
+@@ -2558,6 +2558,58 @@ fn a_sound_layer_treats_the_mix_for_its_span_alone() {
+     assert!(off < 0.01, "a muted layer still moved the mix by {off:.4}");
+ }
+ 
++/// The censorship packages are usable by the real export pipeline, and
++/// removing a layer restores the mix without moving either source clip.
++#[test]
++fn tyrions_censor_export_preserves_duration_and_restores_sound() {
++    let scratch = Scratch::new("tyrions-censor");
++    let wav = scratch.path().join("clock.wav");
++    clock_wav(&wav, 4);
++    let mut studio = Studio::new(scratch.path(), "Censor", video(WIDTH, HEIGHT, 30, 1));
++    let clock = studio.import(&wav);
++    let lanes = studio.lanes();
++    studio.apply(Command::AddClip {
++        media: clock, lane: lanes[0], start: at(0.0), ripple: false,
++    });
++    let plain = studio.export("original");
++    plain.expect_tone(1.5);
++    plain.expect_quiet(2.5);
++    let mute = studio.made(Command::AddLayerClip {
++        lane: None, start: at(1.25), len: Some(long(0.5)),
++        package: "tyrions.censor-mute".into(), name: "Censor test mute".into(), sound: true,
++    });
++    let muted = studio.export("mute");
++    muted.expect_length(4.0);
++    muted.expect_sound(4.0);
++    muted.expect_tone(1.05);
++    muted.expect_quiet(1.5);
++    muted.expect_tone(1.8);
++    studio.apply(Command::RemoveClips { items: vec![mute], ripple: false });
++
++    // A beep replaces even silence, showing it is a tone, not just gain.
++    let beep = studio.made(Command::AddLayerClip {
++        lane: None, start: at(2.25), len: Some(long(0.5)),
++        package: "tyrions.censor-beep".into(), name: "Censor test beep".into(), sound: true,
++    });
++    let beeped = studio.export("beep");
++    beeped.expect_length(4.0);
++    beeped.expect_sound(4.0);
++    let audio = beeped.audio.as_ref().unwrap();
++    let from = (2.4 * f64::from(RATE)) as usize * 2;
++    let to = (2.6 * f64::from(RATE)) as usize * 2;
++    let rms = (audio[from..to].iter().map(|s| f64::from(*s).powi(2)).sum::<f64>()
++        / (to - from) as f64).sqrt();
++    assert!(rms > 0.07 && rms < 0.2, "censor beep RMS {rms}");
++    beeped.expect_quiet(2.05);
++    beeped.expect_quiet(2.8);
++    studio.apply(Command::RemoveClips { items: vec![beep], ripple: false });
++    let restored = studio.export("restored");
++    restored.expect_length(4.0);
++    restored.expect_sound(4.0);
++    restored.expect_tone(1.5);
++    restored.expect_quiet(2.5);
++}
++
+ /// A reversed copy of a span plays its seconds backwards, picture and
+ /// sound, and comes out of the host's reverse job as one file the
+ /// timeline reads like any other. The screen recording's seconds 1 to 6
+diff --git a/src/crates/concat/locales-kitty/ar.json b/src/crates/concat/locales-kitty/ar.json
+index 7dc9035..309bb0d 100644
+--- a/src/crates/concat/locales-kitty/ar.json
++++ b/src/crates/concat/locales-kitty/ar.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "تحت الشريط العلوي في {0}",
+   "kitty.phone.webcam": "كاميرا الويب",
+   "kitty.phone.webcam2": "كاميرا الويب الثانية",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "حفظ مجددًا",
+   "kitty.save.cancel": "إلغاء الحفظ",
+diff --git a/src/crates/concat/locales-kitty/az.json b/src/crates/concat/locales-kitty/az.json
+index fe2bef2..3c37912 100644
+--- a/src/crates/concat/locales-kitty/az.json
++++ b/src/crates/concat/locales-kitty/az.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} üst panelinin altında",
+   "kitty.phone.webcam": "Veb-kamera",
+   "kitty.phone.webcam2": "İkinci veb-kamera",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Yenidən saxla",
+   "kitty.save.cancel": "Saxlamağı ləğv et",
+diff --git a/src/crates/concat/locales-kitty/bn.json b/src/crates/concat/locales-kitty/bn.json
+index b830910..5d8da11 100644
+--- a/src/crates/concat/locales-kitty/bn.json
++++ b/src/crates/concat/locales-kitty/bn.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0}-এর ওপরের বারের নিচে",
+   "kitty.phone.webcam": "ওয়েবক্যাম",
+   "kitty.phone.webcam2": "দ্বিতীয় ওয়েবক্যাম",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "আবার সেভ করুন",
+   "kitty.save.cancel": "সেভ বাতিল করুন",
+diff --git a/src/crates/concat/locales-kitty/de.json b/src/crates/concat/locales-kitty/de.json
+index fa1b376..442c0e0 100644
+--- a/src/crates/concat/locales-kitty/de.json
++++ b/src/crates/concat/locales-kitty/de.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Unter der oberen Leiste von {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Zweite Webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Erneut speichern",
+   "kitty.save.cancel": "Speichern abbrechen",
+diff --git a/src/crates/concat/locales-kitty/en.json b/src/crates/concat/locales-kitty/en.json
+index 36de3e3..cf52b1b 100644
+--- a/src/crates/concat/locales-kitty/en.json
++++ b/src/crates/concat/locales-kitty/en.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Under {0}'s top bar",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Second webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Save again",
+   "kitty.save.cancel": "Cancel saving",
+diff --git a/src/crates/concat/locales-kitty/es.json b/src/crates/concat/locales-kitty/es.json
+index 6a51de1..595cd68 100644
+--- a/src/crates/concat/locales-kitty/es.json
++++ b/src/crates/concat/locales-kitty/es.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Bajo la barra superior de {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Segunda webcam",
++  "kitty.censor.muteCaption": "Silenciar audio del subtítulo",
++  "kitty.censor.beepCaption": "Pitido en audio del subtítulo",
++  "kitty.censor.restoreCaption": "Restaurar audio del subtítulo",
++  "kitty.censor.muteWord": "Silenciar palabra",
++  "kitty.censor.beepWord": "Pitido",
++  "kitty.censor.restoreWord": "Restaurar palabra",
++  "kitty.censor.missing": "Este subtítulo ya no está disponible.",
++  "kitty.censor.untimed": "Esta palabra no tiene tiempos fiables. Usa el subtítulo completo o una transcripción con tiempos.",
++  "kitty.censor.locked": "Desbloquea primero el subtítulo o la capa de censura.",
++  "kitty.censor.overlap": "Hay otra capa de censura superpuesta. Restáurala primero.",
++  "kitty.censor.noneToRestore": "No hay censura correspondiente que restaurar.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Guardar de nuevo",
+   "kitty.save.cancel": "Cancelar el guardado",
+diff --git a/src/crates/concat/locales-kitty/fa.json b/src/crates/concat/locales-kitty/fa.json
+index dd93907..501a5ba 100644
+--- a/src/crates/concat/locales-kitty/fa.json
++++ b/src/crates/concat/locales-kitty/fa.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "زیر نوار بالای {0}",
+   "kitty.phone.webcam": "وب‌کم",
+   "kitty.phone.webcam2": "وب‌کم دوم",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "ذخیرهٔ دوباره",
+   "kitty.save.cancel": "لغو ذخیره",
+diff --git a/src/crates/concat/locales-kitty/fr.json b/src/crates/concat/locales-kitty/fr.json
+index 407055b..4a4f4b5 100644
+--- a/src/crates/concat/locales-kitty/fr.json
++++ b/src/crates/concat/locales-kitty/fr.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Sous la barre du haut de {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Deuxième webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Enregistrer à nouveau",
+   "kitty.save.cancel": "Annuler l'enregistrement",
+diff --git a/src/crates/concat/locales-kitty/he.json b/src/crates/concat/locales-kitty/he.json
+index 43571f1..b1dc697 100644
+--- a/src/crates/concat/locales-kitty/he.json
++++ b/src/crates/concat/locales-kitty/he.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "מתחת לסרגל העליון של {0}",
+   "kitty.phone.webcam": "מצלמת רשת",
+   "kitty.phone.webcam2": "מצלמת רשת שנייה",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "שמירה שוב",
+   "kitty.save.cancel": "ביטול השמירה",
+diff --git a/src/crates/concat/locales-kitty/hi.json b/src/crates/concat/locales-kitty/hi.json
+index 8e6e4f2..174c889 100644
+--- a/src/crates/concat/locales-kitty/hi.json
++++ b/src/crates/concat/locales-kitty/hi.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} की ऊपरी पट्टी के नीचे",
+   "kitty.phone.webcam": "वेबकैम",
+   "kitty.phone.webcam2": "दूसरा वेबकैम",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "फिर से सेव करें",
+   "kitty.save.cancel": "सेव करना रद्द करें",
+diff --git a/src/crates/concat/locales-kitty/hr.json b/src/crates/concat/locales-kitty/hr.json
+index e56839b..b96a51e 100644
+--- a/src/crates/concat/locales-kitty/hr.json
++++ b/src/crates/concat/locales-kitty/hr.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Ispod gornje trake aplikacije {0}",
+   "kitty.phone.webcam": "Web-kamera",
+   "kitty.phone.webcam2": "Druga web-kamera",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Spremi ponovno",
+   "kitty.save.cancel": "Prekini spremanje",
+diff --git a/src/crates/concat/locales-kitty/hu.json b/src/crates/concat/locales-kitty/hu.json
+index 42e5830..44f1ae3 100644
+--- a/src/crates/concat/locales-kitty/hu.json
++++ b/src/crates/concat/locales-kitty/hu.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} felső sávja alatt",
+   "kitty.phone.webcam": "Webkamera",
+   "kitty.phone.webcam2": "Második webkamera",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatikus keretezés",
+   "kitty.save.again": "Mentés újra",
+   "kitty.save.cancel": "Mentés megszakítása",
+diff --git a/src/crates/concat/locales-kitty/id.json b/src/crates/concat/locales-kitty/id.json
+index 2afb29e..ed0b62e 100644
+--- a/src/crates/concat/locales-kitty/id.json
++++ b/src/crates/concat/locales-kitty/id.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Di bawah bilah atas {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Webcam kedua",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Simpan lagi",
+   "kitty.save.cancel": "Batalkan penyimpanan",
+diff --git a/src/crates/concat/locales-kitty/it.json b/src/crates/concat/locales-kitty/it.json
+index 4231cf6..100bf95 100644
+--- a/src/crates/concat/locales-kitty/it.json
++++ b/src/crates/concat/locales-kitty/it.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Sotto la barra in alto di {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Seconda webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Salva di nuovo",
+   "kitty.save.cancel": "Annulla il salvataggio",
+diff --git a/src/crates/concat/locales-kitty/ja.json b/src/crates/concat/locales-kitty/ja.json
+index 7f141db..be01550 100644
+--- a/src/crates/concat/locales-kitty/ja.json
++++ b/src/crates/concat/locales-kitty/ja.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0}の上部バーの下",
+   "kitty.phone.webcam": "Webカメラ",
+   "kitty.phone.webcam2": "2台目のWebカメラ",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "もう一度保存",
+   "kitty.save.cancel": "保存をキャンセル",
+diff --git a/src/crates/concat/locales-kitty/ko.json b/src/crates/concat/locales-kitty/ko.json
+index e6da2fb..ecbc887 100644
+--- a/src/crates/concat/locales-kitty/ko.json
++++ b/src/crates/concat/locales-kitty/ko.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} 상단 바 아래",
+   "kitty.phone.webcam": "웹캠",
+   "kitty.phone.webcam2": "두 번째 웹캠",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "다시 저장",
+   "kitty.save.cancel": "저장 취소",
+diff --git a/src/crates/concat/locales-kitty/nl.json b/src/crates/concat/locales-kitty/nl.json
+index da095c2..3b01c4c 100644
+--- a/src/crates/concat/locales-kitty/nl.json
++++ b/src/crates/concat/locales-kitty/nl.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Onder de bovenbalk van {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Tweede webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Opnieuw opslaan",
+   "kitty.save.cancel": "Opslaan annuleren",
+diff --git a/src/crates/concat/locales-kitty/pl.json b/src/crates/concat/locales-kitty/pl.json
+index a098960..55cc68f 100644
+--- a/src/crates/concat/locales-kitty/pl.json
++++ b/src/crates/concat/locales-kitty/pl.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Pod górnym paskiem {0}",
+   "kitty.phone.webcam": "Kamera",
+   "kitty.phone.webcam2": "Druga kamera",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Zapisz ponownie",
+   "kitty.save.cancel": "Anuluj zapisywanie",
+diff --git a/src/crates/concat/locales-kitty/pt-BR.json b/src/crates/concat/locales-kitty/pt-BR.json
+index eee27ab..ab269f9 100644
+--- a/src/crates/concat/locales-kitty/pt-BR.json
++++ b/src/crates/concat/locales-kitty/pt-BR.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Sob a barra superior do {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Segunda webcam",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Salvar de novo",
+   "kitty.save.cancel": "Cancelar o salvamento",
+diff --git a/src/crates/concat/locales-kitty/ru.json b/src/crates/concat/locales-kitty/ru.json
+index c5fd4f9..e1fc4f7 100644
+--- a/src/crates/concat/locales-kitty/ru.json
++++ b/src/crates/concat/locales-kitty/ru.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Под верхней панелью {0}",
+   "kitty.phone.webcam": "Веб-камера",
+   "kitty.phone.webcam2": "Вторая веб-камера",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Сохранить ещё раз",
+   "kitty.save.cancel": "Отменить сохранение",
+diff --git a/src/crates/concat/locales-kitty/th.json b/src/crates/concat/locales-kitty/th.json
+index 942f98a..31a4dde 100644
+--- a/src/crates/concat/locales-kitty/th.json
++++ b/src/crates/concat/locales-kitty/th.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "อยู่ใต้แถบด้านบนของ {0}",
+   "kitty.phone.webcam": "เว็บแคม",
+   "kitty.phone.webcam2": "เว็บแคมตัวที่สอง",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "บันทึกอีกครั้ง",
+   "kitty.save.cancel": "ยกเลิกการบันทึก",
+diff --git a/src/crates/concat/locales-kitty/tr.json b/src/crates/concat/locales-kitty/tr.json
+index 236e588..795a8c4 100644
+--- a/src/crates/concat/locales-kitty/tr.json
++++ b/src/crates/concat/locales-kitty/tr.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} üst çubuğunun altında",
+   "kitty.phone.webcam": "Web kamerası",
+   "kitty.phone.webcam2": "İkinci web kamerası",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Yeniden kaydet",
+   "kitty.save.cancel": "Kaydetmeyi iptal et",
+diff --git a/src/crates/concat/locales-kitty/uk.json b/src/crates/concat/locales-kitty/uk.json
+index 1037411..ea430db 100644
+--- a/src/crates/concat/locales-kitty/uk.json
++++ b/src/crates/concat/locales-kitty/uk.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Під верхньою панеллю {0}",
+   "kitty.phone.webcam": "Вебкамера",
+   "kitty.phone.webcam2": "Друга вебкамера",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Зберегти ще раз",
+   "kitty.save.cancel": "Скасувати збереження",
+diff --git a/src/crates/concat/locales-kitty/ur.json b/src/crates/concat/locales-kitty/ur.json
+index 2d41973..5175049 100644
+--- a/src/crates/concat/locales-kitty/ur.json
++++ b/src/crates/concat/locales-kitty/ur.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "{0} کی اوپری پٹی کے نیچے",
+   "kitty.phone.webcam": "ویب کیم",
+   "kitty.phone.webcam2": "دوسرا ویب کیم",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "دوبارہ محفوظ کریں",
+   "kitty.save.cancel": "محفوظ کرنا منسوخ کریں",
+diff --git a/src/crates/concat/locales-kitty/vi.json b/src/crates/concat/locales-kitty/vi.json
+index b1b7bcf..2e0d5f7 100644
+--- a/src/crates/concat/locales-kitty/vi.json
++++ b/src/crates/concat/locales-kitty/vi.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "Dưới thanh trên cùng của {0}",
+   "kitty.phone.webcam": "Webcam",
+   "kitty.phone.webcam2": "Webcam thứ hai",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "Lưu lại",
+   "kitty.save.cancel": "Hủy lưu",
+diff --git a/src/crates/concat/locales-kitty/zh-Hans.json b/src/crates/concat/locales-kitty/zh-Hans.json
+index 5707071..b223581 100644
+--- a/src/crates/concat/locales-kitty/zh-Hans.json
++++ b/src/crates/concat/locales-kitty/zh-Hans.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "在 {0} 的顶栏下",
+   "kitty.phone.webcam": "摄像头",
+   "kitty.phone.webcam2": "第二个摄像头",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "再次保存",
+   "kitty.save.cancel": "取消保存",
+diff --git a/src/crates/concat/locales-kitty/zh-TW.json b/src/crates/concat/locales-kitty/zh-TW.json
+index 32f45e3..06ded63 100644
+--- a/src/crates/concat/locales-kitty/zh-TW.json
++++ b/src/crates/concat/locales-kitty/zh-TW.json
+@@ -109,6 +109,17 @@
+   "kitty.phone.underTopBar": "在 {0} 的頂列下",
+   "kitty.phone.webcam": "網路攝影機",
+   "kitty.phone.webcam2": "第二台網路攝影機",
++  "kitty.censor.muteCaption": "Mute caption audio",
++  "kitty.censor.beepCaption": "Beep caption audio",
++  "kitty.censor.restoreCaption": "Restore caption audio",
++  "kitty.censor.muteWord": "Mute word",
++  "kitty.censor.beepWord": "Beep word",
++  "kitty.censor.restoreWord": "Restore word",
++  "kitty.censor.missing": "This caption is no longer available.",
++  "kitty.censor.untimed": "No reliable timing for this word. Use the whole caption or a timed transcription.",
++  "kitty.censor.locked": "Unlock the caption or censor layer first.",
++  "kitty.censor.overlap": "Another censor layer overlaps this interval. Restore it first.",
++  "kitty.censor.noneToRestore": "No matching censorship to restore.",
+   "kitty.reframe.automatic": "Automatic framing",
+   "kitty.save.again": "再次儲存",
+   "kitty.save.cancel": "取消儲存",
+diff --git a/src/crates/concat/src/lib.rs b/src/crates/concat/src/lib.rs
+index 4d60672..103362f 100644
+--- a/src/crates/concat/src/lib.rs
++++ b/src/crates/concat/src/lib.rs
+@@ -1809,6 +1809,13 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
+         list.on_nudge(on_window!(|state, seconds: f32| {
+             state.handle(Msg::Captions(M::ListNudge(f64::from(seconds))));
+         }));
++        list.on_censor(on_window!(|state, id: SharedString, caret: i32, action: SharedString| {
++            if let Ok(caret) = usize::try_from(caret) {
++                state.handle(Msg::Captions(M::ListCensor {
++                    id: id.to_string(), caret, action: action.to_string(),
++                }));
++            }
++        }));
+         list.on_keyword(on_window!(|state, row: i32, caret: i32| {
+             if let (Ok(index), Ok(caret)) = (usize::try_from(row), usize::try_from(caret)) {
+                 state.handle(Msg::Captions(M::ListKeyword { index, caret }));
+diff --git a/src/crates/concat/src/panes/captions.rs b/src/crates/concat/src/panes/captions.rs
+index 79cf0a4..310dfc6 100644
+--- a/src/crates/concat/src/panes/captions.rs
++++ b/src/crates/concat/src/panes/captions.rs
+@@ -142,6 +142,8 @@ pub enum CaptionsMsg {
+         /// The caret.
+         caret: usize,
+     },
++    /// Treat the audio of the word under the caption-list caret.
++    ListCensor { id: String, caret: usize, action: String },
+ }
+ 
+ /// The clip a transcription is running over, as the finished segments
+@@ -482,6 +484,16 @@ impl CaptionsPane {
+                     edit_captions(studio, vec![CaptionEdit::Shift { items, by }]);
+                 }
+             }
++            CaptionsMsg::ListCensor { id, caret, action } => {
++                if let Some(mode) = crate::studio::censor::CensorMode::from_action(&action)
++                    && let Some(row) = list_rows(studio).into_iter().find(|row| row.id.to_string() == id)
++                    && let Some(word) = word_at(&row.text, caret)
++                {
++                    if !studio.lane_locked(row.lane) {
++                        studio.censor_caption(row.id, Some(word), mode);
++                    }
++                }
++            }
+             CaptionsMsg::ListKeyword { index, caret } => {
+                 if let Some(row) = list_rows(studio).into_iter().nth(index)
+                     && let Some(word) = word_at(&row.text, caret)
+diff --git a/src/crates/concat/src/studio.rs b/src/crates/concat/src/studio.rs
+index 7fbf398..2e6bedd 100644
+--- a/src/crates/concat/src/studio.rs
++++ b/src/crates/concat/src/studio.rs
+@@ -71,6 +71,7 @@ mod masks;
+ use masking::{MaskFrame, MaskGrip};
+ mod bin;
+ mod chains;
++pub(crate) mod censor;
+ #[cfg(test)]
+ mod copy_tests;
+ mod edit;
+diff --git a/src/crates/concat/src/studio/censor.rs b/src/crates/concat/src/studio/censor.rs
+new file mode 100644
+index 0000000..883d7cd
+--- /dev/null
++++ b/src/crates/concat/src/studio/censor.rs
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++//! Non-destructive audio censorship. Caption times select sound-layer
++//! spans, not edits to a video or an audio source. Both playback and export
++//! use the existing sound-layer bus mixer.
++
++use super::*;
++use concat_host::captions::{CaptionRow, CaptionWord};
++
++const MUTE: &str = "tyrions.censor-mute";
++const BEEP: &str = "tyrions.censor-beep";
++const PREFIX: &str = "Censor [";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum CensorMode {
++    Mute,
++    Beep,
++    Restore,
++}
++
++impl CensorMode {
++    pub(crate) fn from_action(action: &str) -> Option<Self> {
++        match action {
++            "censor-mute" => Some(Self::Mute),
++            "censor-beep" => Some(Self::Beep),
++            "censor-restore" => Some(Self::Restore),
++            _ => None,
++        }
++    }
++
++    fn package(self) -> Option<&'static str> {
++        match self {
++            Self::Mute => Some(MUTE),
++            Self::Beep => Some(BEEP),
++            Self::Restore => None,
++        }
++    }
++}
++
++fn caption_prefix(id: ItemId) -> String {
++    format!("{PREFIX}{id}:")
++}
++
++fn tag(id: ItemId, word: Option<usize>) -> String {
++    let part = word.map_or_else(|| "all".to_owned(), |i| format!("w{i}"));
++    format!("{}{part}]", caption_prefix(id))
++}
++
++fn is_censor(item: &Item) -> bool {
++    matches!(&item.content, Content::SoundLayer)
++        && item.name.starts_with(PREFIX)
++        && item.filters.len() == 1
++        && item.filters[0]
++            .known()
++            .is_some_and(|effect| matches!(effect.package.as_str(), MUTE | BEEP))
++}
++
++fn row_for(doc: &Doc, id: ItemId) -> Option<CaptionRow> {
++    let item = doc_view::item(doc, id)?;
++    let lane = doc_view::lane(doc, item.lane)?;
++    if Some(lane.sequence) != doc.view.showing {
++        return None;
++    }
++    let Content::Title(title) = &item.content else { return None };
++    // Imported Clips Kitty 3.0 titles are often on ordinary lanes and
++    // identified by kittyLookLink, even before a Heard link can be made.
++    if lane.captions.is_none() && item.heard.is_none()
++        && !concat_doc::kitty::get_str(&item.residual, "kittyLookLink")
++            .is_some_and(|link| !link.is_empty())
++    {
++        return None;
++    }
++    let zero = item.start.display_seconds() - item.offset.display_seconds();
++    let words = concat_doc::model::word_spans(&title.content)
++        .into_iter()
++        .map(|(text, from, _)| {
++            let at = title.words.iter().find(|w| w.from == from);
++            CaptionWord {
++                text,
++                start: at.map(|w| zero + w.start),
++                end: at.map(|w| zero + w.end),
++                keyword: at.is_some_and(|w| w.keyword),
++            }
++        }).collect();
++    Some(CaptionRow {
++        id, lane: item.lane, start: item.start.display_seconds(),
++        end: doc_view::end(item).display_seconds(), text: title.content.clone(),
++        words, heard_in: item.heard.map(|h| h.clip),
++    })
++}
++
++/// A single-word tile without per-word times is usable by its own span.
++/// A multi-word tile without timings cannot identify the audio of a word.
++/// The caller may instead explicitly choose the entire caption.
++fn target_span(row: &CaptionRow, word: Option<usize>) -> Option<(f64, f64)> {
++    let (a, b) = match word {
++        None => (row.start, row.end),
++        Some(i) => {
++            let w = row.words.get(i)?;
++            match (w.start, w.end) {
++                (Some(a), Some(b)) => (a, b),
++                _ if row.words.len() == 1 => (row.start, row.end),
++                _ => return None,
++            }
++        }
++    };
++    if !a.is_finite() || !b.is_finite() || !row.start.is_finite() || !row.end.is_finite() {
++        return None;
++    }
++    let a = a.max(row.start).max(0.0);
++    let b = b.min(row.end);
++    (b > a).then_some((a, b))
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Problem {
++    Missing,
++    Untimed,
++    Locked,
++    Overlap,
++    NoneToRestore,
++}
++
++impl Problem {
++    fn key(&self) -> &'static str {
++        match self {
++            Self::Missing => "kitty.censor.missing",
++            Self::Untimed => "kitty.censor.untimed",
++            Self::Locked => "kitty.censor.locked",
++            Self::Overlap => "kitty.censor.overlap",
++            Self::NoneToRestore => "kitty.censor.noneToRestore",
++        }
++    }
++}
++
++/// A single atomic document edit. Existing censorship on the same target
++/// is replaced, not stacked. Whole-caption operations also replace/restore
++/// any individual-word treatments belonging to that caption. Do not mix
++/// conflicting overlapping layers from different targets.
++fn plan(
++    doc: &Doc,
++    row: &CaptionRow,
++    word: Option<usize>,
++    mode: CensorMode,
++    locked: &impl Fn(LaneId) -> bool,
++) -> Result<Command, Problem> {
++    if locked(row.lane) {
++        return Err(Problem::Locked);
++    }
++    let prefix = caption_prefix(row.id);
++    // Single-word tiles use one identity regardless of which UI was used.
++    let span_word = word.or_else(|| (row.words.len() == 1).then_some(0));
++    let word = if row.words.len() == 1 { None } else { word };
++    let name = tag(row.id, word);
++    let items = doc_view::items(doc);
++    let old: Vec<ItemId> = items.iter()
++        .filter(|(_, item)| is_censor(item)
++            && if word.is_none() { item.name.starts_with(&prefix) } else { item.name == name })
++        .map(|(id, _)| *id)
++        .collect();
++    if items.iter().any(|(id, item)| old.contains(id) && locked(item.lane)) {
++        return Err(Problem::Locked);
++    }
++    let mut commands = Vec::new();
++    if !old.is_empty() {
++        commands.push(Command::RemoveClips { items: old.clone(), ripple: false });
++    }
++    if let Some(package) = mode.package() {
++        let (a, b) = target_span(row, span_word).ok_or(Problem::Untimed)?;
++        let start = doc_view::tick(a.max(0.0));
++        let end = doc_view::tick(b).min(doc_view::duration(doc));
++        let len = (end - start).to_len().ok_or(Problem::Untimed)?;
++        // Adjacent words can share a boundary. Genuine overlapping ASR
++        // spans are refused rather than silently stacking treatments.
++        if items.iter().any(|(id, item)| {
++            !old.contains(id) && is_censor(item) && item.start < end
++                && doc_view::end(item) > start
++        }) {
++            return Err(Problem::Overlap);
++        }
++        commands.push(layer(doc, start, len, package, name, &old, locked));
++    }
++    if commands.is_empty() {
++        return Err(Problem::NoneToRestore);
++    }
++    Ok(Command::Batch { commands })
++}
++
++fn layer(
++    doc: &Doc,
++    start: Tick,
++    len: TickLen,
++    package: &str,
++    name: String,
++    old: &[ItemId],
++    locked: &impl Fn(LaneId) -> bool,
++) -> Command {
++    // Reuse only a dedicated, unmuted, unlocked top lane. A new lane
++    // otherwise ensures the censorship is above other audio treatments.
++    let lane = doc_view::lanes(doc).last().copied().filter(|lane| {
++        !locked(*lane)
++            && doc_view::lane(doc, *lane).is_some_and(|l| !l.muted && l.captions.is_none())
++            && doc_view::on_lane(doc, *lane).all(|(_, item)| is_censor(item))
++            && doc_view::is_free(doc, *lane, start, len, old)
++    });
++    Command::AddLayerClip {
++        start, len: Some(len), package: package.to_owned(), name, sound: true, lane,
++    }
++}
++
++impl Studio {
++    pub(crate) fn censor_caption_words(&self, id: ItemId) -> Option<usize> {
++        row_for(self.doc(), id).map(|row| row.words.len())
++    }
++
++    /// word=None is explicitly the whole caption, not an ordinary Mute
++    /// on the text element itself.
++    pub(crate) fn censor_caption(&mut self, id: ItemId, word: Option<usize>, mode: CensorMode) {
++        self.flush_commit();
++        let command = row_for(self.doc(), id)
++            .ok_or(Problem::Missing)
++            .and_then(|row| plan(self.doc(), &row, word, mode, &|lane| self.lane_locked(lane)));
++        match command {
++            Ok(command) => {
++                let selection = self.selection.clone();
++                self.apply(command);
++                self.selection = selection;
++            }
++            Err(problem) => self.notify(&t(problem.key()), true),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use concat_doc::commands::Cue;
++    use concat_doc::model::{CaptionLook, MediaKind, TimedWord};
++    use crate::doc_view::bench::Bench;
++
++    fn fixture() -> (Bench, ItemId, ItemId) {
++        let mut bench = Bench::new();
++        let media = bench.add_media("game.mp4", MediaKind::Video, 5.0);
++        let lane = bench.main_lane();
++        let video = bench.add_clip(media, lane, 0.0);
++        bench.apply(&Command::PlaceCaptions {
++            cues: vec![Cue {
++                start: doc_view::tick(1.0), len: doc_view::len(1.0),
++                words: "qué mierda".into(), heard: None,
++                times: vec![
++                    TimedWord { start: 0.0, end: 0.3, from: 0, to: 3, keyword: false },
++                    TimedWord { start: 0.4, end: 0.8, from: 4, to: 10, keyword: false },
++                ],
++            }],
++            look: CaptionLook::default(), lane: None,
++        });
++        let caption = doc_view::items(bench.doc()).into_iter()
++            .find(|(id, _)| row_for(bench.doc(), *id).is_some()).unwrap().0;
++        (bench, video, caption)
++    }
++
++    #[test]
++    fn word_mute_beep_restore_leave_video_and_captions_unchanged() {
++        let (mut bench, video, caption) = fixture();
++        let original_video = doc_view::item(bench.doc(), video).unwrap().clone();
++        let original_caption = doc_view::item(bench.doc(), caption).unwrap().clone();
++        let duration = doc_view::duration(bench.doc());
++        for mode in [CensorMode::Mute, CensorMode::Beep, CensorMode::Restore] {
++            let row = row_for(bench.doc(), caption).unwrap();
++            let command = plan(bench.doc(), &row, Some(1), mode, &|_| false).unwrap();
++            bench.apply(&command);
++            let layers: Vec<_> = doc_view::items(bench.doc()).into_iter()
++                .filter(|(_, item)| is_censor(item)).collect();
++            if let Some(package) = mode.package() {
++                assert_eq!(layers.len(), 1);
++                let item = layers[0].1;
++                assert_eq!(item.start, doc_view::tick(1.4));
++                assert_eq!(doc_view::end(item), doc_view::tick(1.8));
++                assert_eq!(item.filters[0].known().unwrap().package, package);
++            } else {
++                assert!(layers.is_empty());
++            }
++            assert_eq!(doc_view::duration(bench.doc()), duration);
++            assert_eq!(doc_view::item(bench.doc(), video).unwrap(), &original_video);
++            assert_eq!(doc_view::item(bench.doc(), caption).unwrap(), &original_caption);
++        }
++    }
++
++    #[test]
++    fn legacy_kitty_titles_without_caption_lanes_are_recognized() {
++        let (bench, _, caption) = fixture();
++        let mut doc: Doc = bench.doc().clone();
++        let lane = doc_view::item(&doc, caption).unwrap().lane;
++        doc.lanes.update(lane, |lane| lane.captions = None).unwrap();
++        doc.items.update(caption, |item| {
++            concat_doc::kitty::set(
++                &mut item.residual, "kittyLookLink", Some(&serde_json::json!("captions")),
++            );
++            if let Content::Title(title) = &mut item.content {
++                title.content = "mierda".into();
++                title.words.clear();
++            }
++        }).unwrap();
++        let row = row_for(&doc, caption).unwrap();
++        assert_eq!(target_span(&row, Some(0)), Some((1.0, 2.0)));
++        assert!(plan(&doc, &row, None, CensorMode::Mute, &|_| false).is_ok());
++    }
++
++    #[test]
++    fn restoring_a_whole_caption_removes_its_individual_word_layers_only() {
++        let (mut bench, _, caption) = fixture();
++        for word in [0, 1] {
++            let row = row_for(bench.doc(), caption).unwrap();
++            let command = plan(bench.doc(), &row, Some(word), CensorMode::Mute, &|_| false).unwrap();
++            bench.apply(&command);
++        }
++        let count = doc_view::items(bench.doc()).iter().filter(|(_, item)| is_censor(item)).count();
++        assert_eq!(count, 2);
++        let row = row_for(bench.doc(), caption).unwrap();
++        let command = plan(bench.doc(), &row, None, CensorMode::Restore, &|_| false).unwrap();
++        bench.apply(&command);
++        assert!(doc_view::items(bench.doc()).iter().all(|(_, item)| !is_censor(item)));
++    }
++
++    #[test]
++    fn unknown_word_times_are_not_guessed() {
++        let (bench, _, caption) = fixture();
++        let mut row = row_for(bench.doc(), caption).unwrap();
++        row.words[1].start = None;
++        assert!(target_span(&row, Some(1)).is_none());
++        assert_eq!(target_span(&row, None), Some((1.0, 2.0)));
++        row.words.remove(0);
++        assert_eq!(target_span(&row, Some(0)), Some((1.0, 2.0)));
++    }
++}
+diff --git a/src/crates/concat/src/studio/keyboard.rs b/src/crates/concat/src/studio/keyboard.rs
+index 10ead32..b271ffc 100644
+--- a/src/crates/concat/src/studio/keyboard.rs
++++ b/src/crates/concat/src/studio/keyboard.rs
+@@ -163,6 +163,12 @@ impl Studio {
+         else {
+             return;
+         };
++        if let Some(mode) = super::censor::CensorMode::from_action(action) {
++            if !self.lane_locked(clip.lane) {
++                self.censor_caption(item_id, None, mode);
++            }
++            return;
++        }
+         match action {
+             "copy" => self.copy_clips(Some(id)),
+             "duplicate" => self.duplicate_selected(),
+diff --git a/src/crates/concat/src/studio/keyframes.rs b/src/crates/concat/src/studio/keyframes.rs
+index 25dc68b..d223b82 100644
+--- a/src/crates/concat/src/studio/keyframes.rs
++++ b/src/crates/concat/src/studio/keyframes.rs
+@@ -2388,14 +2388,34 @@ impl Studio {
+             ));
+             rows.push(rule());
+         }
+-        let audible = kind != Kind::Image;
+-        rows.push(check(
+-            "mute",
+-            &t("studio.mute"),
+-            &keymap::label(&self.prefs, "mute"),
+-            clip.sound.volume.value <= 0.0,
+-            !locked && audible,
+-        ));
++        // A text's generic Mute does not censor what was said. Replace it
++        // for actual captions with the three audio-treatment actions.
++        if let Some(words) = doc_view::parse::<ItemId>(id)
++            .and_then(|id| self.censor_caption_words(id))
++        {
++            let labels = if words == 1 {
++                ["kitty.censor.muteWord", "kitty.censor.beepWord", "kitty.censor.restoreWord"]
++            } else {
++                ["kitty.censor.muteCaption", "kitty.censor.beepCaption", "kitty.censor.restoreCaption"]
++            };
++            for (action_id, label) in [
++                ("censor-mute", labels[0]),
++                ("censor-beep", labels[1]),
++                ("censor-restore", labels[2]),
++            ] {
++                rows.push(action(action_id, t(label), Glyph::Waveform, "", !locked));
++            }
++            rows.push(rule());
++        } else {
++            let audible = kind != Kind::Image;
++            rows.push(check(
++                "mute",
++                &t("studio.mute"),
++                &keymap::label(&self.prefs, "mute"),
++                clip.sound.volume.value <= 0.0,
++                !locked && audible,
++            ));
++        }
+         rows.push(check("lock", &t("studio.lockTrack"), "", locked, true));
+         rows.push(rule());
+         rows.push(MenuItemData {
+diff --git a/src/crates/concat/ui/dialogs/captions.slint b/src/crates/concat/ui/dialogs/captions.slint
+index 9669f4d..4bca28b 100644
+--- a/src/crates/concat/ui/dialogs/captions.slint
++++ b/src/crates/concat/ui/dialogs/captions.slint
+@@ -204,6 +204,7 @@ export global CaptionList {
+     /// them; -1 when none does.
+     in-out property <int> caret-row: -1;
+     in-out property <int> caret: 0;
++    in-out property <string> censor-caret-id: "";
+     /// A row clicked: with Shift, the rows from the last click to it; with
+     /// Ctrl or Cmd, it added to the selection or taken out.
+     callback row-clicked(index: int, range: bool, toggle: bool);
+@@ -222,6 +223,8 @@ export global CaptionList {
+     callback nudge(seconds: float);
+     /// The word at the caret marked as a keyword, or not.
+     callback keyword(row: int, caret: int);
++    callback censor(id: string, caret: int, action: string);
++
+ }
+ 
+ /// One row: where the caption starts, and its words to edit.
+@@ -281,6 +284,7 @@ component CaptionListRow inherits Rectangle {
+             changed has-focus => {
+                 if (self.has-focus) {
+                     CaptionList.caret-row = root.index;
++                    CaptionList.censor-caret-id = root.caption.id;
+                     CaptionList.caret = self.cursor-position-byte-offset;
+                     CaptionList.row-focused(root.index);
+                 } else if (self.text != root.caption.text) {
+@@ -386,6 +390,31 @@ export component CaptionListSection inherits DialogSection {
+         }
+     }
+ 
++    // Place the caret inside a word, then choose its audio treatment.
++    // These work on the original sound interval, not the text item.
++    HorizontalLayout {
++        spacing: 6px;
++        alignment: start;
++        Button {
++            label: I18n.t("kitty.censor.muteWord");
++            ghost: true;
++            enabled: CaptionList.censor-caret-id != "";
++            clicked => { CaptionList.censor(CaptionList.censor-caret-id, CaptionList.caret, "censor-mute"); }
++        }
++        Button {
++            label: I18n.t("kitty.censor.beepWord");
++            ghost: true;
++            enabled: CaptionList.censor-caret-id != "";
++            clicked => { CaptionList.censor(CaptionList.censor-caret-id, CaptionList.caret, "censor-beep"); }
++        }
++        Button {
++            label: I18n.t("kitty.censor.restoreWord");
++            ghost: true;
++            enabled: CaptionList.censor-caret-id != "";
++            clicked => { CaptionList.censor(CaptionList.censor-caret-id, CaptionList.caret, "censor-restore"); }
++        }
++    }
++
+     HorizontalLayout {
+         spacing: 6px;
+         alignment: start;
