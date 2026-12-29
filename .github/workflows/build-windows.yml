@@ -67,6 +67,11 @@ jobs:
         with:
           fetch-depth: ${{ inputs.concat_tag != '' && '0' || '1' }}
           persist-credentials: false
+      - name: Apply TyrionsTV censorship patch
+        shell: bash
+        run: |
+          git apply --check ClipsKitty_Censor_v0.2.patch
+          git apply ClipsKitty_Censor_v0.2.patch
       - name: Merge Concat's release in the runner (nothing is pushed)
         if: inputs.concat_tag != ''
         shell: bash
