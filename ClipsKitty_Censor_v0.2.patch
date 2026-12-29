@@ -1,9 +1,9 @@
 diff --git a/scripts/test-tyrions-censor.py b/scripts/test-tyrions-censor.py
 new file mode 100644
-index 0000000..13d85aa
+index 0000000..9549262
 --- /dev/null
 +++ b/scripts/test-tyrions-censor.py
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,114 @@
 +#!/usr/bin/env python3
 +"""Independent FFmpeg CLI check of the editor's existing AudioBus algorithm.
 +The Rust/Slint build and the actual editor/export integration are separate
@@ -13,6 +13,7 @@ index 0000000..13d85aa
 +from pathlib import Path
 +import array
 +import math
++import re
 +import subprocess
 +import sys
 +import tomllib
@@ -28,7 +29,16 @@ index 0000000..13d85aa
 +    p = PACKAGES / ("tyrions.censor-" + mode)
 +    value = tomllib.loads((p / "effect.toml").read_text())["ffmpeg"]["chain"]
 +    assert value == tomllib.loads((p / "fixtures.toml").read_text())["case"][0]["chain"]
-+    assert not any(c in value for c in ";[]\n\r")
++    assert not any(c in value for c in ";[]\n\r{}")
++    # These are deliberately literal chains with no quoted or nested
++    # options. Compare every filter with the editor's actual allowlist,
++    # not with FFmpeg's broader list of supported filters.
++    source = (PACKAGES.parent / "src/filters.rs").read_text()
++    allowlist = source.split("pub const ALLOWED:", 1)[1].split(";", 1)[0]
++    allowed = set(re.findall(r'"([a-z0-9_]+)"', allowlist))
++    names = [entry.partition("=")[0] for entry in value.split(",")]
++    assert all(name in allowed for name in names), f"Unapproved filter(s): {set(names) - allowed}"
++    assert not any(option in value for option in ("file=", "psfile=", "filename="))
 +    return value
 +
 +
@@ -80,6 +90,8 @@ index 0000000..13d85aa
 +
 +
 +def run():
++    for mode in ("mute", "beep"):
++        print(f"PASS editor allowlist / fixture / slot check: {mode}: {chain(mode)}")
 +    base = mix([])
 +    for mode in ("mute", "beep"):
 +        out = mix([(mode, 1, 2)])
@@ -130,10 +142,10 @@ index 83f3ee5..dd8f9cd 100644
              Content::SoundLayer
 diff --git a/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml b/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml
 new file mode 100644
-index 0000000..c88b958
+index 0000000..2af5aba
 --- /dev/null
 +++ b/src/crates/concat-effects/packages/tyrions.censor-beep/effect.toml
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,12 @@
 +[effect]
 +id = "tyrions.censor-beep"
 +name = "Censor Beep"
@@ -143,16 +155,18 @@ index 0000000..c88b958
 +description = "Replace audio in a sound layer with a 1000 Hz tone."
 +
 +[ffmpeg]
-+chain = "aeval=exprs='0.18*sin(2*PI*1000*t)|0.18*sin(2*PI*1000*t)'"
++# Use only the editor's allowed filters: generate a constant from silence,
++# modulate it at 1000 Hz, and remove the DC component. No source or aeval.
++chain = "volume=0,dcshift=shift=0.36,tremolo=f=1000:d=1,highpass=f=100"
 diff --git a/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml b/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml
 new file mode 100644
-index 0000000..b81bd38
+index 0000000..ddc6be5
 --- /dev/null
 +++ b/src/crates/concat-effects/packages/tyrions.censor-beep/fixtures.toml
 @@ -0,0 +1,3 @@
 +[[case]]
 +name = "default"
-+chain = "aeval=exprs='0.18*sin(2*PI*1000*t)|0.18*sin(2*PI*1000*t)'"
++chain = "volume=0,dcshift=shift=0.36,tremolo=f=1000:d=1,highpass=f=100"
 diff --git a/src/crates/concat-effects/packages/tyrions.censor-mute/effect.toml b/src/crates/concat-effects/packages/tyrions.censor-mute/effect.toml
 new file mode 100644
 index 0000000..f8e6922
